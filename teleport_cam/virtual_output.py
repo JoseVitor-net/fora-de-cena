@@ -1,4 +1,4 @@
-"""Generic raw-video process adapter. GPL code is never imported into this process."""
+﻿"""Generic raw-video process adapter. GPL code is never imported into this process."""
 from __future__ import annotations
 import json
 import os
@@ -13,9 +13,27 @@ from .scene import Frame
 
 
 def output_command() -> list[str]:
+    """Prefer the Rust output worker when available (lower latency), fallback to Python."""
+    forced = os.environ.get('FORADECENA_OUTPUT', '').lower()
     if getattr(sys, 'frozen', False):
-        return [str(resource_root() / 'video_output' / 'ForaDeCenaVideoOutput.exe')]
-    return [sys.executable, '-I', str(resource_root() / 'camera_output' / 'main.py')]
+        py = [str(resource_root() / 'video_output' / 'ForaDeCenaVideoOutput.exe')]
+        rs = resource_root() / 'video_output_rs' / 'ForaDeCenaVideoOutputRs.exe'
+        if forced == 'python':
+            return py
+        if forced == 'rust' and rs.is_file():
+            return [str(rs)]
+        if rs.is_file():
+            return [str(rs)]
+        return py
+    root = resource_root()
+    rs_dev = root / 'camera_output_rs' / 'target' / 'release' / 'fora-de-cena-video-output-rs.exe'
+    py = [sys.executable, '-I', str(root / 'camera_output' / 'main.py')]
+    if forced == 'python':
+        return py
+    if forced == 'rust' and rs_dev.is_file():
+        return [str(rs_dev)]
+    # Auto: use Rust only when explicitly built (keeps default stable).
+    return py
 
 
 def output_environment() -> dict[str, str]:
@@ -90,7 +108,10 @@ class VirtualOutput:
             while True:
                 frame = self.frames.get()
                 if frame is None or self.closed.is_set():
-                    self.process.stdin.close()
+                    try:
+                        self.process.stdin.close()
+                    except OSError:
+                        pass
                     return
                 write_all(self.process.stdin, memoryview(frame).cast('B'))
                 self.responses.put_nowait(read_message(self.process.stdout))
@@ -146,6 +167,12 @@ class VirtualOutput:
         finally:
             self.thread.join(timeout=1)
             if self.process.stdin is not None:
-                self.process.stdin.close()
+                try:
+                    self.process.stdin.close()
+                except OSError:
+                    pass
             if self.process.stdout is not None:
-                self.process.stdout.close()
+                try:
+                    self.process.stdout.close()
+                except OSError:
+                    pass

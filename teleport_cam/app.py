@@ -199,10 +199,10 @@ class App:
         self.right.columnconfigure(0,weight=1)
         label(self.right,'Câmera enviada à chamada',0)
         backend_combo=combo(self.right,self.backend,['Só prévia','OBS Virtual Camera','Unity Capture'],1)
-        self.output_help=tk.StringVar(value='No Meet, escolha OBS Virtual Camera. Se ainda não instalou o OBS, clique em Preparar vídeo para o Meet.')
+        self.output_help=tk.StringVar(value='No Teams, Meet ou Discord, escolha OBS Virtual Camera. No Teams: Configurações > Dispositivos > Câmera > OBS Virtual Camera. Se ainda não instalou o OBS, clique em Preparar vídeo para chamadas.')
         ctk.CTkLabel(self.right,textvariable=self.output_help,wraplength=315,
             text_color=c['muted'],font=font,justify='left').grid(row=2,column=0,sticky='w',pady=10)
-        ctk.CTkButton(self.right,text='Preparar vídeo para o Meet',command=self.prepare_meet,height=36,corner_radius=10,
+        ctk.CTkButton(self.right,text='Preparar vídeo para chamadas',command=self.prepare_meet,height=36,corner_radius=10,
             fg_color=c['accent'],hover_color=c['accent_hover'],font=font).grid(row=3,column=0,sticky='ew')
         ctk.CTkButton(self.right,text='Reconectar saída',command=lambda:self.command('virtual'),height=32,corner_radius=10,
             fg_color=c['surface'],hover_color=c['line'],text_color=c['text'],font=font).grid(row=4,column=0,sticky='w',pady=(8,14))
@@ -329,18 +329,26 @@ class App:
 
     def prepare_meet(self) -> None:
         if self.engine is not None and self.engine.running:
-            self.status.set('Pare a câmera antes de preparar a saída para o Meet.')
+            self.status.set('Pare a câmera antes de trocar a saída virtual.')
             return
         if self.scanning:
             self.status.set('Aguarde a busca de câmeras terminar e tente novamente.')
             return
-        if not any('obs' in device.name.lower() and 'virtual' in device.name.lower() for device in self.devices):
-            self.output_help.set('Não encontrei OBS Virtual Camera. Instale o OBS pelo site oficial; depois clique em Atualizar lista na aba Câmera. Não é preciso manter o OBS aberto.')
-            self.status.set('Abrindo o download oficial do OBS. A instalação é feita por você; o app não instala drivers automaticamente.')
-            webbrowser.open('https://obsproject.com/download')
+        has_unity = any('unity' in d.name.lower() and ('capture' in d.name.lower() or 'video' in d.name.lower()) for d in self.devices)
+        has_obs = any('obs' in d.name.lower() and 'virtual' in d.name.lower() for d in self.devices)
+        if has_unity:
+            self.backend.set('Câmera virtual privada (Unity Capture)')
+            self.output_help.set('Sem OBS Studio: driver Unity Capture detectado. No Teams/Meet, selecione "Unity Video Capture".')
+            self.status.set('Câmera virtual privada detectada. Inicie a câmera e selecione "Unity Video Capture" no Teams.')
             return
-        self.backend.set('OBS Virtual Camera')
-        self.status.set('Pronto para iniciar. No Meet, escolha OBS Virtual Camera e desative desfoque/fundo virtual. Deixe a câmera virtual parada no OBS.')
+        if has_obs:
+            self.backend.set('OBS Virtual Camera (alternativa)')
+            self.output_help.set('Unity Capture não encontrado; OBS Virtual Camera detectado. Funciona sem abrir o OBS. Para modo sem OBS, instale o Unity Capture.')
+            self.status.set('OBS Virtual Camera detectado (alternativa). Para câmera privada sem OBS, instale o Unity Capture.')
+            return
+        self.output_help.set('Nenhuma câmera virtual encontrada. Instale o Unity Capture (driver leve, sem OBS Studio), depois clique em Atualizar lista.')
+        self.status.set('Abrindo download do Unity Capture (1 instalação, pede administrador). Depois selecione "Unity Video Capture" no Teams.')
+        webbrowser.open('https://github.com/schellingb/UnityCapture/releases/latest')
 
     def copy_meet_code(self) -> None:
         if self.bridge is None:
