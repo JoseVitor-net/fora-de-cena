@@ -7,6 +7,53 @@ import cv2
 import numpy as np
 from .virtual_output import VirtualOutput
 from .gesture import HoldGate
+
+
+class _VirtualSender:
+    """Sends the latest frame to VirtualOutput without blocking the render loop."""
+    def __init__(self, output: VirtualOutput) -> None:
+        self.output = output
+        self._lock = Lock()
+        self._frame: Frame | None = None
+        self._event = Event()
+        self._closed = Event()
+        self._error: Exception | None = None
+        self.thread = Thread(target=self._run, daemon=True, name='virtual-send')
+        self.thread.start()
+
+    def push(self, frame: Frame) -> None:
+        with self._lock:
+            if self._error is not None:
+                error = self._error
+                raise RuntimeError(str(error)) from error
+            self._frame = frame
+            self._event.set()
+
+    def error(self) -> Exception | None:
+        with self._lock:
+            return self._error
+
+    def _run(self) -> None:
+        try:
+            while not self._closed.is_set():
+                self._event.wait(timeout=0.1)
+                with self._lock:
+                    frame = self._frame
+                    self._frame = None
+                    self._event.clear()
+                if frame is None:
+                    continue
+                self.output.send(frame)
+        except Exception as error:
+            with self._lock:
+                self._error = error
+            self._event.set()
+
+    def close(self) -> None:
+        self._closed.set()
+        self._event.set()
+        self.thread.join(timeout=2)
+        self.output.close()
 from .gesture_guides import guide_for
 from .scene import Frame, Scene
 from .vision import Detector, Segmenter
@@ -57,14 +104,16 @@ class Engine:
         self.fps = 0.0
         self.progress = 0.0
         self.running = True
+        self._virtual_opening = False
+        self._virtual_result: Queue[VirtualOutput | Exception | None] = Queue()
         self.thread = Thread(target=self._run, daemon=True, name='video')
         self.thread.start()
 
     def snapshot(self) -> tuple[Frame | None, str, float]:
         with self.lock:
             notes = [self.message, self.virtual_status, self.gesture_error, self.effect_error, self.background_status]
-            return (None if self.preview is None else self.preview.copy(),
-                    '\n'.join(note for note in notes if note), self.fps)
+            preview = None if self.preview is None else self.preview.copy()
+            return (preview, '\n'.join(note for note in notes if note), self.fps)
 
     def _set_message(self, text: str) -> None:
         with self.lock:
@@ -144,19 +193,41 @@ class Engine:
             capture.release()
         raise RuntimeError('Webcam indisponível. Atualize a lista, confira permissões e feche outras aplicações que a utilizam.')
 
-    def _open_virtual(self,width:int,height:int) -> VirtualOutput | None:
-        if self.settings.virtual=='off': return None
+    def _request_virtual(self, width:int, height:int) -> None:
+        if self.settings.virtual=='off' or self._virtual_opening:
+            return
+        self._virtual_opening = True
+        self.virtual_status = 'Conectando saída virtual…'
+
+        def work() -> None:
+            try:
+                result: VirtualOutput | Exception = VirtualOutput(width,height,self.settings.fps,self.settings.virtual)
+            except (RuntimeError,OSError,ValueError) as error:
+                result = error
+            finally:
+                self._virtual_opening = False
+            self._virtual_result.put(result)
+
+        Thread(target=work, daemon=True, name='virtual-open').start()
+
+    def _apply_virtual_result(self, sender: _VirtualSender | None) -> _VirtualSender | None:
         try:
-            virtual=VirtualOutput(width,height,self.settings.fps,self.settings.virtual)
-            self.virtual_status=f'Saída: {virtual.device} · {width} × {height}'
-            return virtual
-        except (RuntimeError,OSError,ValueError) as error:
-            self.virtual_status=f'Saída virtual indisponível: {error}. Instale/libere o driver e reconecte a saída.'
+            result = self._virtual_result.get_nowait()
+        except Empty:
+            return sender
+        if sender is not None:
+            sender.close()
+        if isinstance(result, Exception):
+            self.virtual_active = False
+            self.virtual_status = f'Saída virtual indisponível: {result}. Instale/libere o driver e reconecte a saída.'
             return None
+        self.virtual_active = True
+        self.virtual_status = f'Saída: {result.device} · {result.width} × {result.height} @ {self.settings.fps} fps'
+        return _VirtualSender(result)
 
     def _run(self) -> None:
         capture:cv2.VideoCapture | None=None
-        virtual:VirtualOutput | None=None
+        virtual:_VirtualSender | None=None
         inference:Thread | None=None
         scene=Scene()
         adaptive=LiveBackground()
@@ -169,7 +240,6 @@ class Engine:
         samples:list[Frame]=[]
         calibration_face=False
         previous_observation=0.0
-        virtual_attempted=False
         failed_reads=0
         measured=monotonic()
         count=0
@@ -200,10 +270,9 @@ class Engine:
                     motion_progress=self.gesture_progress
                     silhouette=self.silhouette
                 height,width=frame.shape[:2]
-                if not virtual_attempted:
-                    virtual=self._open_virtual(width,height)
-                    virtual_attempted=True
-                    self.virtual_active=virtual is not None
+                virtual = self._apply_virtual_result(virtual)
+                if virtual is None and not self._virtual_opening and self.settings.virtual!='off':
+                    self._request_virtual(width,height)
                 while True:
                     try: command=self.commands.get_nowait()
                     except Empty: break
@@ -243,9 +312,11 @@ class Engine:
                             self.effect_mode=mode
                             self._set_message('Efeito selecionado para a próxima ativação.')
                     elif command=='virtual':
-                        if virtual is not None: virtual.close()
-                        virtual=self._open_virtual(width,height)
-                        self.virtual_active=virtual is not None
+                        if virtual is not None:
+                            virtual.close()
+                            virtual=None
+                        self.virtual_active=False
+                        self._request_virtual(width,height)
                 if calibration is not None:
                     elapsed=now-calibration
                     self._set_message(f'Saia do enquadramento. Capturando em {max(0,4-elapsed):.1f} s…')
@@ -299,32 +370,44 @@ class Engine:
                         gate.reset()
                 try:
                     background=scene.background
-                    if self.dynamic_background and background is not None and calibration is None and scene.pending is None:
-                        if silhouette is not None and now-silhouette.captured_at<=0.35:
-                            adaptive.observe(silhouette.frame,silhouette.mask,silhouette.captured_at)
-                        if scene.hidden or effect is not None:
-                            background=adaptive.render(frame,scene.background,now)
+                    dynamic_ready = (self.dynamic_background and background is not None and calibration is None and scene.pending is None)
+                    if dynamic_ready and silhouette is not None and now-silhouette.captured_at<=0.35:
+                        adaptive.observe(silhouette.frame,silhouette.mask,silhouette.captured_at)
+                    if effect is not None and background is not None:
+                        if dynamic_ready:
+                            live_background=adaptive.render(frame,scene.background,now)
                             self.background_status=adaptive.status
                         else:
-                            self.background_status='Fundo adaptativo aprendendo as áreas visíveis.'
-                    else:
-                        self.background_status='Fundo estático.' if scene.background is not None else ''
-                    if effect is not None and background is not None:
-                        output=effect.render(frame,background,now)
+                            live_background=background
+                            self.background_status='Fundo estático.' if scene.background is not None else ''
+                        output=effect.render(frame,live_background,now)
                         if effect.finished(now):
                             effect=None
                             gate.reset()
                             previous_observation=now
                             self._set_message('Desaparecido. Baixe a mão e repita para voltar.' if scene.hidden else 'Imagem ao vivo. Baixe a mão para armar o próximo gesto.')
+                    elif calibration is None and scene.pending is not None:
+                        output=scene.pending
+                        self.background_status='Fundo estático.' if scene.background is not None else ''
+                    elif scene.hidden and background is not None:
+                        if dynamic_ready:
+                            output=adaptive.render(frame,scene.background,now)
+                            self.background_status=adaptive.status
+                        else:
+                            output=background
+                            self.background_status='Fundo estático.'
                     else:
-                        output=scene.render(frame)
-                        if scene.hidden and background is not None: output=background.copy()
+                        output=frame
+                        if dynamic_ready:
+                            self.background_status='Fundo adaptativo aprendendo as áreas visíveis.'
+                        else:
+                            self.background_status='Fundo estático.' if scene.background is not None else ''
                 except ValueError as error:
                     gate.reset()
                     effect=None
                     requested=None
                     self._set_message(str(error))
-                    output=np.zeros_like(frame)
+                    output=frame
                 self.hidden=scene.hidden
                 self.phase=('calibrating' if calibration is not None else 'confirm' if scene.pending is not None else
                             'teleporting' if effect is not None or requested is not None else 'uncalibrated' if scene.background is None else
@@ -335,7 +418,7 @@ class Engine:
                 output_sent=False
                 if virtual is not None:
                     try:
-                        virtual.send(np.ascontiguousarray(output))
+                        virtual.push(output)
                         output_sent=True
                     except (RuntimeError,OSError,ValueError) as error:
                         virtual.close()
@@ -353,7 +436,8 @@ class Engine:
                     self.fps=count/(now-measured)
                     measured,count=now,0
                 with self.lock:
-                    self.preview=scene.pending.copy() if scene.pending is not None else output
+                    # Copy for the UI thread; virtual output already copies its own frame.
+                    self.preview=output.copy()
                     self.preview_revision+=1
                 self.stop.wait(max(0,1/self.settings.fps-(monotonic()-tick)))
         except Exception as error:

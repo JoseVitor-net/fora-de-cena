@@ -1,4 +1,4 @@
-"""Generic raw-video process adapter. GPL code is never imported into this process."""
+﻿"""Generic raw-video process adapter. GPL code is never imported into this process."""
 from __future__ import annotations
 import json
 import os
@@ -90,7 +90,10 @@ class VirtualOutput:
             while True:
                 frame = self.frames.get()
                 if frame is None or self.closed.is_set():
-                    self.process.stdin.close()
+                    try:
+                        self.process.stdin.close()
+                    except OSError:
+                        pass
                     return
                 write_all(self.process.stdin, memoryview(frame).cast('B'))
                 self.responses.put_nowait(read_message(self.process.stdout))
@@ -146,6 +149,12 @@ class VirtualOutput:
         finally:
             self.thread.join(timeout=1)
             if self.process.stdin is not None:
-                self.process.stdin.close()
+                try:
+                    self.process.stdin.close()
+                except OSError:
+                    pass
             if self.process.stdout is not None:
-                self.process.stdout.close()
+                try:
+                    self.process.stdout.close()
+                except OSError:
+                    pass
