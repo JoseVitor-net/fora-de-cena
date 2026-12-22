@@ -4,6 +4,9 @@ from threading import Thread
 from time import monotonic
 import os
 import webbrowser
+import urllib.request
+from pathlib import Path
+import subprocess
 import tkinter as tk
 from PIL import Image, ImageTk
 import customtkinter as ctk
@@ -343,12 +346,48 @@ class App:
             return
         if has_obs:
             self.backend.set('OBS Virtual Camera (alternativa)')
-            self.output_help.set('Unity Capture não encontrado; OBS Virtual Camera detectado. Funciona sem abrir o OBS. Para modo sem OBS, instale o Unity Capture.')
-            self.status.set('OBS Virtual Camera detectado (alternativa). Para câmera privada sem OBS, instale o Unity Capture.')
+            self.output_help.set('Unity Capture não encontrado; OBS Virtual Camera detectado. Funciona sem abrir o OBS. Para instalar a câmera privada sem OBS, clique em Instalar câmera virtual privada.')
+            self.status.set('OBS Virtual Camera detectado. Clique em Instalar câmera virtual privada para usar sem OBS.')
             return
-        self.output_help.set('Nenhuma câmera virtual encontrada. Instale o Unity Capture (driver leve, sem OBS Studio), depois clique em Atualizar lista.')
-        self.status.set('Abrindo download do Unity Capture (1 instalação, pede administrador). Depois selecione "Unity Video Capture" no Teams.')
-        webbrowser.open('https://github.com/schellingb/UnityCapture/releases/latest')
+        self.install_unity_capture()
+
+    def install_unity_capture(self) -> None:
+        if getattr(self, '_installing_unity', False):
+            self.status.set('Instalação da câmera virtual já está em andamento...')
+            return
+        self._installing_unity = True
+        self.status.set('Baixando driver da câmera virtual privada (Unity Capture)...')
+        self.output_help.set('Instalando câmera virtual privada. Vai aparecer um pedido de administrador (UAC) para registrar o driver.')
+
+        def work() -> None:
+            try:
+                base = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'ForaDeCena' / 'UnityCapture'
+                base.mkdir(parents=True, exist_ok=True)
+                files = ['UnityCaptureFilter32.dll', 'UnityCaptureFilter64.dll', 'Install.bat']
+                repo = 'https://raw.githubusercontent.com/schellingb/UnityCapture/master/Install/'
+                for name in files:
+                    req = urllib.request.Request(repo + name, headers={'User-Agent': 'ForaDeCena'})
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        (base / name).write_bytes(r.read())
+                # Run installer elevated (UAC). This registers the virtual camera driver.
+                proc = subprocess.run(
+                    ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+                     f"Start-Process -FilePath cmd.exe -ArgumentList '/c ""{base / 'Install.bat'}""' -Verb RunAs -Wait -WorkingDirectory '{base}'"],
+                    capture_output=True, text=True, timeout=180)
+                if proc.returncode != 0:
+                    raise RuntimeError(proc.stderr.strip() or 'Instalação cancelada ou sem permissão de administrador.')
+                msg = 'Driver instalado. Clique em Atualizar lista e selecione "Unity Video Capture" no Teams/Meet.'
+            except Exception as e:
+                msg = f'Falha ao instalar câmera virtual: {e}'
+            def done() -> None:
+                self._installing_unity = False
+                self.status.set(msg)
+                self.refresh_devices()
+            try:
+                self.root.after(0, done)
+            except Exception:
+                self._installing_unity = False
+        Thread(target=work, daemon=True, name='install-unity-capture').start()
 
     def copy_meet_code(self) -> None:
         if self.bridge is None:
